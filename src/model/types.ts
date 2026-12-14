@@ -12,6 +12,8 @@ export type NodeDef = {
   /** For exclusiveGateway: the flow id used when no condition matches. */
   defaultFlowId?: string;
   attachedToRef?: string;
+  /** For boundaryEvent: false when cancelActivity="false" (non-interrupting). */
+  interrupting?: boolean;
   timerDefinition?: string;
   messageRef?: string;
   eventDefinition?: string;

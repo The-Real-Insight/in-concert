@@ -461,8 +461,7 @@ export async function parseBpmnXml(xml: string): Promise<NormalizedGraph> {
         node.attachedToRef = typeof attachedTo === 'string' ? attachedTo : attachedTo?.id;
         node.timerDefinition = getTimerDefinition(boundaryEl);
         node.eventDefinition = getEventDefinition(boundaryEl as { eventDefinitions?: { $type?: string }[] });
-        const isInterrupting = boundaryEl.cancelActivity !== false;
-        (node as NodeDef & { interrupting?: boolean }).interrupting = isInterrupting;
+        node.interrupting = boundaryEl.cancelActivity !== false;
       }
 
       const nodeExtensions = extensionByNode[flowEl.id];

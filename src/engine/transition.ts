@@ -95,10 +95,8 @@ export function applyTransition(
     }
   };
 
-  /** Consume `tokenId` at `fromNodeId` and put a new token on every outgoing flow. */
-  const advanceToken = (fromNodeId: string, tokenId: string, scopeId: string) => {
-    setTokenStatus(tokenId, 'CONSUMED');
-    emit('TOKEN_CONSUMED', { tokenId });
+  /** Put a new token on every outgoing flow of `fromNodeId`. */
+  const spawnOutgoing = (fromNodeId: string, scopeId: string) => {
     for (const flow of getOutgoingFlows(graph, fromNodeId)) {
       const toNodeId = getTargetNode(graph, flow.id);
       if (!toNodeId) continue;
@@ -108,6 +106,64 @@ export function applyTransition(
       newContinuations.push(createTokenAtNodeCont(state._id, newTokenId, toNodeId, scopeId, flow.id, now));
     }
     patchTokens(() => [...tokens]);
+  };
+
+  /** Consume `tokenId` at `fromNodeId` and put a new token on every outgoing flow. */
+  const advanceToken = (fromNodeId: string, tokenId: string, scopeId: string) => {
+    setTokenStatus(tokenId, 'CONSUMED');
+    emit('TOKEN_CONSUMED', { tokenId });
+    spawnOutgoing(fromNodeId, scopeId);
+  };
+
+  /**
+   * Arm every timer boundary event attached to `nodeId` when its work item
+   * opens. Same mechanism as an intermediate timer: a TimerRef in
+   * `waits.timers` plus a TIMER_DUE continuation at the due time.
+   */
+  const armBoundaryTimers = (nodeId: string, tokenId: string, scopeId: string, workItemId: string) => {
+    for (const boundary of Object.values(graph.nodes)) {
+      if (boundary.type !== 'boundaryEvent' || boundary.attachedToRef !== nodeId || !boundary.timerDefinition) {
+        continue;
+      }
+      const dueAt = computeNextFire(classifyTimer(boundary.timerDefinition), now);
+      const timerId = uuidv4();
+      const interrupting = boundary.interrupting !== false;
+      waits.timers = [
+        ...(waits.timers ?? []),
+        {
+          timerId,
+          nodeId: boundary.id,
+          tokenId,
+          scopeId,
+          dueAt,
+          isBoundary: true,
+          boundary: { attachedToNodeId: nodeId, interrupting, workItemId },
+          createdAt: now,
+        },
+      ];
+      statePatch.waits = waits;
+      emit('TIMER_SCHEDULED', { timerId, nodeId: boundary.id, tokenId, dueAt, attachedToNodeId: nodeId, interrupting });
+      newContinuations.push({
+        instanceId: state._id,
+        dueAt,
+        kind: 'TIMER_DUE',
+        payload: { timerId },
+        status: 'READY',
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+  };
+
+  /** Drop the boundary timers still armed on `tokenId` (its activity is over). */
+  const cancelBoundaryTimers = (tokenId: string, exceptTimerId?: string) => {
+    const timers = waits.timers ?? [];
+    const canceled = timers.filter((t) => t.isBoundary && t.tokenId === tokenId && t.timerId !== exceptTimerId);
+    if (canceled.length === 0) return;
+    waits.timers = timers.filter((t) => !canceled.includes(t));
+    statePatch.waits = waits;
+    for (const t of canceled) emit('TIMER_CANCELED', { timerId: t.timerId, nodeId: t.nodeId, tokenId });
   };
 
   const rootScope = scopes.find((s) => s.kind === 'ROOT');
@@ -484,6 +540,7 @@ export function applyTransition(
           createdAt: now,
           updatedAt: now,
         } as Omit<OutboxDoc, '_id'>);
+        armBoundaryTimers(nodeId, tokenId, scopeId, workItemId);
       }
     } else if (node.type === 'exclusiveGateway') {
       const outgoing = getOutgoingFlows(graph, nodeId);
@@ -709,8 +766,42 @@ export function applyTransition(
     }
     waits.timers = (waits.timers ?? []).filter((t) => t.timerId !== timerId);
     statePatch.waits = waits;
-    emit('TIMER_FIRED', { timerId, nodeId: timer.nodeId, tokenId: timer.tokenId });
-    advanceToken(timer.nodeId, timer.tokenId, timer.scopeId);
+    if (timer.isBoundary && timer.boundary) {
+      const { interrupting, attachedToNodeId } = timer.boundary;
+      const workItem = waits.workItems.find((w) => w.tokenId === timer.tokenId && w.status === 'OPEN');
+      if (!workItem) {
+        // The activity ended without canceling its timer: nothing to fire.
+        emit('TIMER_CANCELED', { timerId, nodeId: timer.nodeId, tokenId: timer.tokenId });
+      } else {
+        emit('TIMER_FIRED', {
+          timerId,
+          nodeId: timer.nodeId,
+          tokenId: timer.tokenId,
+          attachedToNodeId,
+          interrupting,
+        });
+        emit('BOUNDARY_TRIGGERED', { nodeId: timer.nodeId, attachedToNodeId, interrupting });
+        if (interrupting) {
+          // Interrupting: the activity ends here, its work item is canceled
+          // and only the boundary path continues.
+          waits.workItems = waits.workItems.filter((w) => w.workItemId !== workItem.workItemId);
+          emit('WORK_ITEM_CANCELED', {
+            workItemId: workItem.workItemId,
+            nodeId: workItem.nodeId,
+            reason: 'BOUNDARY_TIMER',
+            boundaryNodeId: timer.nodeId,
+          });
+          setTokenStatus(timer.tokenId, 'CONSUMED');
+          emit('TOKEN_CONSUMED', { tokenId: timer.tokenId });
+          cancelBoundaryTimers(timer.tokenId);
+        }
+        // Non-interrupting: the activity stays open, the boundary path runs beside it.
+        spawnOutgoing(timer.nodeId, timer.scopeId);
+      }
+    } else {
+      emit('TIMER_FIRED', { timerId, nodeId: timer.nodeId, tokenId: timer.tokenId });
+      advanceToken(timer.nodeId, timer.tokenId, timer.scopeId);
+    }
     statePatch.version = state.version + 1;
     statePatch.lastEventSeq = lastSeq;
     statePatch.updatedAt = now;
@@ -778,6 +869,7 @@ export function applyTransition(
       patchTokens(() => tokens);
     }
     emit('TOKEN_CONSUMED', { tokenId: workItem.tokenId });
+    cancelBoundaryTimers(workItem.tokenId);
     const workCompletedPayload: Record<string, unknown> = { workItemId, nodeId: workItem.nodeId };
     if (pl.completedBy != null) workCompletedPayload.completedBy = pl.completedBy;
     if (pl.completedByDetails != null) workCompletedPayload.completedByDetails = pl.completedByDetails;

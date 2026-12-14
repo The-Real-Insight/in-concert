@@ -430,6 +430,22 @@ worker's fallback poll picks it up then. Any other catch event (signal, conditio
 expression the engine cannot compute are **validation errors** at deploy time — they used to park the
 token silently.
 
+**Timer boundary events** on a single-instance user or service task need no API either. The timer
+is armed when the task's work item opens (`TIMER_SCHEDULED` with `attachedToNodeId`), due after the
+expression counted from then (`P3D` = three calendar days):
+
+- **Interrupting** (`cancelActivity="true"`, the BPMN default): `TIMER_FIRED`, `BOUNDARY_TRIGGERED`,
+  then `WORK_ITEM_CANCELED` (`reason: 'BOUNDARY_TIMER'`) — the work item is gone, the human task is
+  projected `CANCELED`, a later `completeWorkItem` is a no-op — and only the boundary path continues.
+- **Non-interrupting** (`cancelActivity="false"`): the boundary path starts beside the task, which
+  stays open. The timer fires once; a cycle is not repeated.
+- **Task completed first:** the timer is dropped (`TIMER_CANCELED`); its `TIMER_DUE` continuation
+  still comes due and changes nothing.
+
+A boundary timer the engine cannot compute, or one without an outgoing flow, is a validation error;
+any other boundary event (error, message, on a multi-instance task or sub-process) is a validation
+**warning** — it is never triggered.
+
 ---
 
 ### activateSchedules(definitionId, options?)
