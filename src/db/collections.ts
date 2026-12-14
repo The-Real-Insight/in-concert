@@ -186,6 +186,8 @@ export type TimerRef = {
   boundary?: {
     attachedToNodeId: string;
     interrupting: boolean;
+    /** The work item of the activity the timer is attached to. */
+    workItemId?: string;
   };
   createdAt: Date;
 };

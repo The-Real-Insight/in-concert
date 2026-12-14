@@ -221,8 +221,66 @@ describe('T08 - Intermediate timer', () => {
 });
 
 describe('T09-T10 - Boundary timer', () => {
-  it.skip('Interrupting timer - requires boundary timer', async () => {});
-  it.skip('Normal completion before timer - requires boundary timer', async () => {});
+  const completeWork = async (item: { instanceId: string; payload: { workItemId: string } }) => {
+    await client.completeWorkItem(item.instanceId, item.payload.workItemId, { user: MOCK_USER });
+  };
+
+  it('Interrupting timer: Task_A is canceled, the escalation path completes the instance', async () => {
+    const { instanceId } = await deployAndStart(db, bpmnFile('boundary-timer-interrupting.bpmn'), {
+      processName: `T09_BoundaryTimer_${runId}`,
+      user: MOCK_USER,
+    });
+
+    // Task_A is left open: the PT1S boundary timer is armed and waits.
+    const first = await client.processUntilComplete(instanceId, noopHandlers);
+    expect(first.status).toBe('RUNNING');
+    const waiting = await getState(db, instanceId);
+    expect(waiting!.waits.timers).toHaveLength(1);
+    expect(waiting!.waits.timers[0]).toMatchObject({
+      nodeId: 'BoundaryTimer_1',
+      isBoundary: true,
+      boundary: { attachedToNodeId: 'Task_A', interrupting: true },
+    });
+    const taskA = waiting!.waits.workItems.find((w) => w.nodeId === 'Task_A')!;
+
+    const due = waiting!.waits.timers[0]!.dueAt.getTime();
+    await new Promise((r) => setTimeout(r, Math.max(0, due - Date.now()) + 50));
+    const second = await client.processUntilComplete(instanceId, {
+      onServiceCall: async (item) => {
+        if (item.payload.nodeId === 'Task_Escalate') await completeWork(item);
+      },
+    });
+    expect(second.status).toBe('COMPLETED');
+
+    const events = await getEvents(db, instanceId);
+    const canceled = events.filter((e) => e.type === 'WORK_ITEM_CANCELED');
+    expect(canceled).toHaveLength(1);
+    expect(canceled[0]!.payload).toMatchObject({ workItemId: taskA.workItemId, nodeId: 'Task_A' });
+    expect(events.filter((e) => e.type === 'WORK_ITEM_COMPLETED').map((e) => e.payload.nodeId)).toEqual([
+      'Task_Escalate',
+    ]);
+    assertMonotonicEvents(events);
+    assertNoDuplicateTokens((await getState(db, instanceId))!);
+  });
+
+  it('Normal completion before timer: the timer is canceled and never fires', async () => {
+    const { instanceId } = await deployAndStart(db, bpmnFile('boundary-timer-interrupting.bpmn'), {
+      processName: `T10_BoundaryTimer_${runId}`,
+      user: MOCK_USER,
+    });
+    const done = await client.processUntilComplete(instanceId, { onServiceCall: completeWork });
+    expect(done.status).toBe('COMPLETED');
+    expect((await getState(db, instanceId))!.waits.timers).toHaveLength(0);
+
+    // The TIMER_DUE continuation still comes due and must change nothing.
+    await new Promise((r) => setTimeout(r, 1100));
+    await client.processUntilComplete(instanceId, noopHandlers);
+    const events = await getEvents(db, instanceId);
+    const types = events.map((e) => e.type);
+    expect(types).toContain('TIMER_CANCELED');
+    expect(types).not.toContain('TIMER_FIRED');
+    expect(events.filter((e) => e.type === 'WORK_ITEM_COMPLETED').map((e) => e.payload.nodeId)).toEqual(['Task_A']);
+  });
 });
 
 describe('T11-T12 - Boundary error', () => {

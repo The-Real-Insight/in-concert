@@ -226,7 +226,58 @@ export function validateBpmnGraph(graph: NormalizedGraph): ValidationIssue[] {
 
   issues.push(...validateNoOrphanedNodes(graph));
   issues.push(...validateIntermediateCatchEvents(graph));
+  issues.push(...validateBoundaryEvents(graph));
 
+  return issues;
+}
+
+/**
+ * The engine executes a boundary event only as a timer on a single-instance
+ * user or service task. A timer it cannot compute, or one without an outgoing
+ * flow (the token would vanish), is an error. Any other boundary event is
+ * never armed, which is said here as a warning instead of failing silently.
+ */
+function validateBoundaryEvents(graph: NormalizedGraph): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  for (const [nodeId, node] of Object.entries(graph.nodes)) {
+    if (node.type !== 'boundaryEvent') continue;
+    const label = node.name || nodeId;
+    const host = node.attachedToRef ? graph.nodes[node.attachedToRef] : undefined;
+    const supportedHost =
+      host != null && (host.type === 'userTask' || host.type === 'serviceTask') && !host.multiInstance;
+    if (!node.timerDefinition || !supportedHost) {
+      issues.push({
+        rule: 'BOUNDARY_EVENT_UNSUPPORTED',
+        severity: 'warning',
+        elementId: nodeId,
+        elementType: node.type,
+        message: `"${label}": only timer boundary events on a single-instance user or service task are executed; this one is never triggered`,
+      });
+      continue;
+    }
+    try {
+      computeNextFire(classifyTimer(node.timerDefinition), new Date());
+    } catch (err) {
+      issues.push({
+        rule: 'BOUNDARY_TIMER_EXPRESSION',
+        severity: 'error',
+        elementId: nodeId,
+        elementType: node.type,
+        message: `"${label}": timer expression "${node.timerDefinition}" cannot be evaluated (${
+          err instanceof Error ? err.message : String(err)
+        })`,
+      });
+    }
+    if ((graph.metadata.outgoingByNode[nodeId] ?? []).length === 0) {
+      issues.push({
+        rule: 'NO_ORPHANED_NODES',
+        severity: 'error',
+        elementId: nodeId,
+        elementType: node.type,
+        message: `"${label}" has no outgoing flow`,
+      });
+    }
+  }
   return issues;
 }
 
